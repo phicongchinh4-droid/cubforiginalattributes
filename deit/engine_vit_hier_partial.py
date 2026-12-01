@@ -20,6 +20,29 @@ import time
 from collections import Counter
 
 
+def _compute_attr_loss(attr_logits, target_attrs, pos_weight_val=1.0, cos_weight=0.0, sample_weights=None):
+    """Compute Soft BCE (+ optional Cosine alignment) loss for continuous attributes."""
+    pos_w = None
+    if pos_weight_val != 1.0:
+        pos_w = torch.full(
+            (attr_logits.shape[1],), pos_weight_val,
+            device=attr_logits.device, dtype=attr_logits.dtype
+        )
+    per_sample = F.binary_cross_entropy_with_logits(
+        attr_logits, target_attrs, pos_weight=pos_w, reduction='none'
+    ).mean(dim=-1)
+
+    if cos_weight > 0.0:
+        cos_loss = 1.0 - F.cosine_similarity(
+            torch.sigmoid(attr_logits.float()), target_attrs.float(), dim=-1
+        )
+        per_sample = per_sample + cos_weight * cos_loss.to(per_sample.dtype)
+
+    if sample_weights is not None:
+        return (per_sample * sample_weights.to(per_sample.dtype)).mean()
+    return per_sample.mean()
+
+
 def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, loss_scaler, max_norm: float = 0,
@@ -101,11 +124,13 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
 
             loss_basic = (F.cross_entropy(basic_out, basic_targets))
 
-            # Continuous Attribute Loss (Soft Binary Cross-Entropy with Free-Grain adaptation)
+            # Continuous Attribute Loss (Soft Binary Cross-Entropy + Cosine with Free-Grain adaptation)
             loss_attr = torch.tensor(0.0, device=device)
             if attr_out is not None and getattr(args, 'attr_loss_weight', 0.0) > 0 and getattr(args, 'class_attrs', None) is not None:
                 class_attrs = args.class_attrs
                 mode = getattr(args, 'attr_freegrain_mode', 'masked')
+                pos_weight_val = getattr(args, 'attr_pos_weight', 1.0)
+                cos_weight = getattr(args, 'attr_cos_weight', 0.0)
 
                 if mode == 'masked':
                     # Masked mode: Only supervise samples that have fine-grained species labels (leaf_labels)
@@ -116,21 +141,34 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
                         sel_attr_output = torch.index_select(attr_out, 0, sel_idx)
                         sel_fine_labels = torch.index_select(fine_targets, 0, sel_idx)
                         target_attrs = class_attrs[sel_fine_labels]
-                        loss_attr = F.binary_cross_entropy_with_logits(sel_attr_output, target_attrs)
+                        loss_attr = _compute_attr_loss(
+                            sel_attr_output, target_attrs,
+                            pos_weight_val=pos_weight_val, cos_weight=cos_weight
+                        )
                 elif mode == 'hierarchical_mean':
-                    # Hierarchical Mean mode: Aggregate attribute prototypes across taxonomy
+                    # Hierarchical Mean mode: Aggregate attribute prototypes across taxonomy with granularity weighting
                     family_attrs = getattr(args, 'family_attrs', None)
                     order_attrs = getattr(args, 'order_attrs', None)
-                    batch_target_attrs = torch.zeros(samples.shape[0], class_attrs.shape[1], device=device)
-                    for idx_b in range(samples.shape[0]):
-                        t_val = targets[idx_b].item()
-                        if t_val > 50:  # fine-grained species known
-                            batch_target_attrs[idx_b] = class_attrs[fine_targets[idx_b]]
-                        elif t_val > 12:  # subordinate family known
-                            batch_target_attrs[idx_b] = family_attrs[sub_targets[idx_b]] if family_attrs is not None else class_attrs[fine_targets[idx_b]]
-                        else:  # basic order known
-                            batch_target_attrs[idx_b] = order_attrs[basic_targets[idx_b]] if order_attrs is not None else class_attrs[fine_targets[idx_b]]
-                    loss_attr = F.binary_cross_entropy_with_logits(attr_out, batch_target_attrs)
+                    leaf_mask = targets > 50
+                    sub_mask = (targets > 12) & (~leaf_mask)
+
+                    batch_target_attrs = (
+                        order_attrs[basic_targets] if order_attrs is not None else class_attrs[fine_targets]
+                    ).clone()
+                    if family_attrs is not None and sub_mask.any():
+                        batch_target_attrs[sub_mask] = family_attrs[sub_targets[sub_mask]]
+                    if leaf_mask.any():
+                        batch_target_attrs[leaf_mask] = class_attrs[fine_targets[leaf_mask]]
+
+                    sample_weights = torch.full((samples.shape[0],), 0.2, device=device, dtype=torch.float32)
+                    sample_weights[sub_mask] = 0.4
+                    sample_weights[leaf_mask] = 1.0
+
+                    loss_attr = _compute_attr_loss(
+                        attr_out, batch_target_attrs,
+                        pos_weight_val=pos_weight_val, cos_weight=cos_weight,
+                        sample_weights=sample_weights
+                    )
 
                 
         loss = loss_fine + loss_sub + loss_basic + sim_loss * args.sim_loss_weight + loss_attr * getattr(args, 'attr_loss_weight', 0.0) 

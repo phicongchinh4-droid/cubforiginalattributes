@@ -2,6 +2,7 @@
 # All rights reserved.
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from functools import partial
 
 
@@ -21,8 +22,11 @@ __all__ = [
 
 
 class HierVisionTransformer(VisionTransformer):
-    def __init__(self, nb_classes, texts=None, num_attributes=0, *args, **kwargs):
+    def __init__(self, nb_classes, texts=None, num_attributes=0,
+                 attr_use_patches=False, attr_fusion_alpha=0.0, *args, **kwargs):
         self.num_attributes = kwargs.pop('num_attributes', num_attributes)
+        self.attr_use_patches = kwargs.pop('attr_use_patches', attr_use_patches)
+        self.attr_fusion_alpha = kwargs.pop('attr_fusion_alpha', attr_fusion_alpha)
         super().__init__(*args, **kwargs)
         #self.pos_embed = nn.Parameter(torch.randn(1, self.embed_len, self.embed_dim) * .02)
         
@@ -47,10 +51,30 @@ class HierVisionTransformer(VisionTransformer):
 
         # Attribute prediction head (312 continuous attributes for CUB)
         if self.num_attributes > 0:
-            self.attr_head = nn.Linear(self.embed_dim, self.num_attributes)
+            if self.attr_use_patches:
+                self.attr_head = nn.Sequential(
+                    nn.Linear(self.embed_dim * 2, self.embed_dim),
+                    nn.GELU(),
+                    nn.Dropout(0.1),
+                    nn.Linear(self.embed_dim, self.num_attributes),
+                )
+            else:
+                self.attr_head = nn.Linear(self.embed_dim, self.num_attributes)
             self.attr_head.apply(self._init_weights)
+            self.register_buffer(
+                'class_attr_proto',
+                torch.zeros(self.num_classes, self.num_attributes)
+            )
+            self.attr_logit_scale = nn.Parameter(torch.tensor(10.0))
         else:
             self.attr_head = None
+
+    @torch.no_grad()
+    def set_class_attrs(self, class_attrs):
+        """Store L2-normalized class attribute prototypes for attribute-guided classification."""
+        if self.attr_head is not None and class_attrs is not None:
+            proto = F.normalize(class_attrs.float(), dim=-1, eps=1e-6)
+            self.class_attr_proto.copy_(proto.to(self.class_attr_proto.device))
 
     def forward_features(self, x):
         # taken from https://github.com/rwightman/pytorch-image-models/blob/master/timm/models/vision_transformer.py
@@ -93,7 +117,19 @@ class HierVisionTransformer(VisionTransformer):
             feats = self.feats_layer(feats.view(feats.size(0), -1))
 
             if self.attr_head is not None:
-                attr_out = self.attr_head(norm_cls)
+                if self.attr_use_patches:
+                    patch_mean = self.norm(intermediates[4][:, 1:].mean(dim=1))
+                    attr_feat = torch.cat([norm_cls, patch_mean], dim=-1)
+                else:
+                    attr_feat = norm_cls
+                attr_out = self.attr_head(attr_feat)
+
+                if self.attr_fusion_alpha > 0 and self.class_attr_proto.abs().sum() > 0:
+                    attr_probs = torch.sigmoid(attr_out.float())
+                    attr_sim = F.normalize(attr_probs, dim=-1, eps=1e-6) @ self.class_attr_proto.float().t()
+                    attr_cls_logits = attr_sim * self.attr_logit_scale.clamp(min=1.0, max=30.0)
+                    out = out + self.attr_fusion_alpha * attr_cls_logits.to(out.dtype)
+
                 return out, family_out, manu_out, feats, attr_out
 
             return out, family_out, manu_out, feats

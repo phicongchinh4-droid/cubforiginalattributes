@@ -167,6 +167,14 @@ def get_args_parser():
                         help='Weight lambda for continuous attribute soft BCE loss (default: 0.0, disabled)')
     parser.add_argument('--attr-freegrain-mode', default='masked', choices=['masked', 'hierarchical_mean'],
                         help='Free-grain adaptation mode: masked (only fine-grained) or hierarchical_mean (prototype average)')
+    parser.add_argument('--attr-fusion-alpha', default=0.0, type=float,
+                        help='Weight alpha for fusing predicted attribute-prototype logits into species classification logits')
+    parser.add_argument('--attr-use-patches', action='store_true',
+                        help='Use both [CLS] and spatial patch tokens with an MLP head for attribute prediction')
+    parser.add_argument('--attr-pos-weight', default=1.0, type=float,
+                        help='Positive class weight in Soft BCE loss to counter sparsity of CUB attributes')
+    parser.add_argument('--attr-cos-weight', default=0.0, type=float,
+                        help='Weight for cosine alignment loss between predicted attribute probs and ground-truth attributes')
     parser.add_argument('--freeze-backbone', action='store_true',
                         help='Freeze transformer backbone (patch_embed, pos_embed, blocks) and train only classification heads + attr_head')
     parser.add_argument('--freeze-all-except-attr', action='store_true',
@@ -307,14 +315,26 @@ def main(args):
     if args.resume and os.path.exists(args.resume) and not args.resume.startswith('https'):
         try:
             ckpt_peek = torch.load(args.resume, map_location='cpu')
-            if 'model' in ckpt_peek and 'attr_head.weight' in ckpt_peek['model']:
-                has_attr_in_checkpoint = True
-                args.num_attributes = ckpt_peek['model']['attr_head.weight'].shape[0]
-                print(f"[Model Init] Auto-detected attr_head in resume checkpoint ({args.num_attributes} attributes).")
+            if 'model' in ckpt_peek:
+                sd_peek = ckpt_peek['model']
+                if 'attr_head.weight' in sd_peek:
+                    has_attr_in_checkpoint = True
+                    args.num_attributes = sd_peek['attr_head.weight'].shape[0]
+                    print(f"[Model Init] Auto-detected linear attr_head in resume checkpoint ({args.num_attributes} attributes).")
+                elif 'attr_head.3.weight' in sd_peek:
+                    has_attr_in_checkpoint = True
+                    args.attr_use_patches = True
+                    args.num_attributes = sd_peek['attr_head.3.weight'].shape[0]
+                    print(f"[Model Init] Auto-detected patch MLP attr_head in resume checkpoint ({args.num_attributes} attributes).")
+                if args.eval and 'args' in ckpt_peek and args.attr_fusion_alpha == 0.0:
+                    saved_alpha = getattr(ckpt_peek['args'], 'attr_fusion_alpha', 0.0)
+                    if saved_alpha > 0:
+                        args.attr_fusion_alpha = saved_alpha
+                        print(f"[Model Init] Auto-restored attr_fusion_alpha={args.attr_fusion_alpha} from checkpoint args.")
         except Exception:
             pass
 
-    use_attr = (args.attr_loss_weight > 0 or bool(args.attr_path) or has_attr_in_checkpoint)
+    use_attr = (args.attr_loss_weight > 0 or args.attr_fusion_alpha > 0 or bool(args.attr_path) or has_attr_in_checkpoint)
 
     model = create_model(
         args.model,
@@ -326,7 +346,9 @@ def main(args):
         img_size=args.input_size,
         nb_classes=args.nb_classes,
         texts=args.texts,
-        num_attributes=args.num_attributes if use_attr else 0
+        num_attributes=args.num_attributes if use_attr else 0,
+        attr_use_patches=args.attr_use_patches,
+        attr_fusion_alpha=args.attr_fusion_alpha,
     )
     print(model)
                     
@@ -392,25 +414,25 @@ def main(args):
     if args.freeze_all_except_attr:
         print("[Freeze] Freezing all model parameters except 'attr_head'...")
         for name_p, p in model.named_parameters():
-            if 'attr_head' in name_p:
+            if 'attr_head' in name_p or 'attr_logit_scale' in name_p:
                 p.requires_grad = True
             else:
                 p.requires_grad = False
     elif args.freeze_backbone:
         print("[Freeze] Freezing transformer backbone (blocks, patch_embed, pos_embed), training classification heads and attr_head...")
         for name_p, p in model.named_parameters():
-            if 'head' in name_p or 'feats_layer' in name_p:
+            if 'head' in name_p or 'feats_layer' in name_p or 'attr_logit_scale' in name_p:
                 p.requires_grad = True
             else:
                 p.requires_grad = False
             
     model.to(device)
 
-    # Load continuous attributes if attribute loss is enabled
+    # Load continuous attributes if attribute loss or prototype fusion is enabled
     args.class_attrs = None
     args.family_attrs = None
     args.order_attrs = None
-    if args.attr_loss_weight > 0:
+    if args.attr_loss_weight > 0 or args.attr_fusion_alpha > 0:
         attr_file = args.attr_path
         if not attr_file and 'BIRD' in args.data_set:
             candidates = [
@@ -427,6 +449,8 @@ def main(args):
             print(f"[Attribute Head] Loading continuous attributes from: {attr_file}")
             raw_attrs = np.loadtxt(attr_file, dtype=np.float32) / 100.0  # normalize to [0, 1]
             args.class_attrs = torch.from_numpy(raw_attrs).to(device)
+            if hasattr(model, 'set_class_attrs'):
+                model.set_class_attrs(args.class_attrs)
             print(f"[Attribute Head] Loaded {args.class_attrs.shape[0]} classes x {args.class_attrs.shape[1]} continuous attributes (normalized to [0, 1]).")
 
             # Precalculate family and order average prototypes if hierarchical_mean mode is selected
@@ -455,7 +479,7 @@ def main(args):
                     print(f"[Attribute Head] Precomputed {num_families} family and {num_orders} order attribute prototypes for free-grain adaptation.")
                 except Exception as e:
                     print(f"[Attribute Head] Warning: Could not precalculate hierarchical mean prototypes: {e}")
-        else:
+        elif args.attr_loss_weight > 0:
             raise FileNotFoundError(f"[Attribute Head] Error: Continuous attribute file not found at '{args.attr_path}'. Please specify a valid --attr-path.")
 
     model_ema = None

@@ -22,6 +22,7 @@ __all__ = [
 
 class HierVisionTransformer(VisionTransformer):
     def __init__(self, nb_classes, texts, *args, **kwargs):
+        num_attributes = kwargs.pop('num_attributes', 0)
         super().__init__(*args, **kwargs)
         #self.pos_embed = nn.Parameter(torch.randn(1, self.embed_len, self.embed_dim) * .02)
         
@@ -32,8 +33,16 @@ class HierVisionTransformer(VisionTransformer):
         if self.len_classes == 3:
             self.num_manufacturer = nb_classes[2]
         self.texts = texts
+        self.num_attributes = num_attributes
         #####################
-        self.head = nn.Linear(self.embed_dim, self.num_classes) if self.num_classes > 0 else nn.Identity()
+        if self.num_attributes > 0:
+            self.attr_head = nn.Linear(self.embed_dim, self.num_attributes)
+            self.attr_head.apply(self._init_weights)
+            self.head = nn.Linear(self.num_attributes, self.num_classes) if self.num_classes > 0 else nn.Identity()
+            self.head.apply(self._init_weights)
+        else:
+            self.attr_head = None
+            self.head = nn.Linear(self.embed_dim, self.num_classes) if self.num_classes > 0 else nn.Identity()
         self.family_head = nn.Linear(self.embed_dim, self.num_family) if self.num_family > 0 else nn.Identity()
         self.family_head.apply(self._init_weights)
         if self.len_classes == 3:
@@ -75,8 +84,13 @@ class HierVisionTransformer(VisionTransformer):
     def forward(self, x):
         intermediates = self.forward_features(x)
         if self.len_classes == 3:
-            out = self.norm(intermediates[4][:, 0])
-            out = self.head(out)
+            norm_cls = self.norm(intermediates[4][:, 0])
+            if self.attr_head is not None:
+                attr_out = self.attr_head(norm_cls)
+                out = self.head(attr_out)
+            else:
+                attr_out = None
+                out = self.head(norm_cls)
             family_out = self.family_head(self.norm(intermediates[3][:, 0]))
             manu_out = self.manufacturer_head(self.norm(intermediates[2][:, 0]))
 
@@ -84,12 +98,21 @@ class HierVisionTransformer(VisionTransformer):
 
             feats = self.feats_layer(feats.view(feats.size(0), -1))
 
+            if attr_out is not None:
+                return out, family_out, manu_out, feats, attr_out
             return out, family_out, manu_out, feats
 
         else:
-            out = self.norm(intermediates[3][:, 0])
-            out = self.head(out)
+            norm_cls = self.norm(intermediates[3][:, 0])
+            if self.attr_head is not None:
+                attr_out = self.attr_head(norm_cls)
+                out = self.head(attr_out)
+            else:
+                attr_out = None
+                out = self.head(norm_cls)
             family_out = self.family_head(intermediates[4][:, 0])
+            if attr_out is not None:
+                return out, family_out, attr_out
             return out, family_out
 
 

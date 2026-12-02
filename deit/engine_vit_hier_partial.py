@@ -20,6 +20,29 @@ import time
 from collections import Counter
 
 
+def _compute_attr_loss(attr_logits, target_attrs, pos_weight_val=1.0, cos_weight=0.0, sample_weights=None):
+    """Compute Soft BCE (+ optional Cosine alignment) loss for continuous attributes."""
+    pos_w = None
+    if pos_weight_val != 1.0:
+        pos_w = torch.full(
+            (attr_logits.shape[1],), pos_weight_val,
+            device=attr_logits.device, dtype=attr_logits.dtype
+        )
+    per_sample = F.binary_cross_entropy_with_logits(
+        attr_logits, target_attrs, pos_weight=pos_w, reduction='none'
+    ).mean(dim=-1)
+
+    if cos_weight > 0.0:
+        cos_loss = 1.0 - F.cosine_similarity(
+            torch.sigmoid(attr_logits.float()), target_attrs.float(), dim=-1
+        )
+        per_sample = per_sample + cos_weight * cos_loss.to(per_sample.dtype)
+
+    if sample_weights is not None:
+        return (per_sample * sample_weights.to(per_sample.dtype)).mean()
+    return per_sample.mean()
+
+
 def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, loss_scaler, max_norm: float = 0,
@@ -69,11 +92,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
         with torch.cuda.amp.autocast():
             out = model(samples)
             sim_loss = torch.tensor(0.0)  
-            if len(out) == 5:
-                outputs, sub_out, basic_out, feats, attr_out = out
-            else:
-                outputs, sub_out, basic_out, feats = out
-                attr_out = None
+            outputs, sub_out, basic_out, feats  = out
 
             feats = feats / feats.norm(dim=-1, keepdim=True)
             caps_embed = caps_embed / caps_embed.norm(dim=-1, keepdim=True) 
@@ -111,7 +130,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
             loss_basic = (F.cross_entropy(basic_out, basic_targets))
 
                 
-        loss = loss_fine + loss_sub + loss_basic + sim_loss * args.sim_loss_weight + loss_attr * args.attr_loss_weight
+        loss = loss_fine + loss_sub + loss_basic + sim_loss * args.sim_loss_weight 
         loss_value = loss.item()
 
         if not math.isfinite(loss_value):
@@ -133,7 +152,6 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
         metric_logger.update(subord_loss=loss_sub.item())
         metric_logger.update(basic_loss=loss_basic.item())
         metric_logger.update(sim_loss=sim_loss.item())
-        metric_logger.update(attr_loss=loss_attr.item())
         metric_logger.update(lr=optimizer.param_groups[0]["lr"])
 
         del feats, caps_embed, loss_i, loss_t, sim_loss, logits, attr_out, loss_attr

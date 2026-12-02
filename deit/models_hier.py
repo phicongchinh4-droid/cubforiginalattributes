@@ -2,6 +2,7 @@
 # All rights reserved.
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from functools import partial
 
 
@@ -52,6 +53,33 @@ class HierVisionTransformer(VisionTransformer):
         #if self.texts is not None:
         self.feats_layer = nn.Linear(self.embed_dim*196, 512) 
         self.feats_layer.apply(self._init_weights)
+
+        # Attribute prediction head (312 continuous attributes for CUB)
+        if self.num_attributes > 0:
+            if self.attr_use_patches:
+                self.attr_head = nn.Sequential(
+                    nn.Linear(self.embed_dim * 2, self.embed_dim),
+                    nn.GELU(),
+                    nn.Dropout(0.1),
+                    nn.Linear(self.embed_dim, self.num_attributes),
+                )
+            else:
+                self.attr_head = nn.Linear(self.embed_dim, self.num_attributes)
+            self.attr_head.apply(self._init_weights)
+            self.register_buffer(
+                'class_attr_proto',
+                torch.zeros(self.num_classes, self.num_attributes)
+            )
+            self.attr_logit_scale = nn.Parameter(torch.tensor(10.0))
+        else:
+            self.attr_head = None
+
+    @torch.no_grad()
+    def set_class_attrs(self, class_attrs):
+        """Store L2-normalized class attribute prototypes for attribute-guided classification."""
+        if self.attr_head is not None and class_attrs is not None:
+            proto = F.normalize(class_attrs.float(), dim=-1, eps=1e-6)
+            self.class_attr_proto.copy_(proto.to(self.class_attr_proto.device))
 
     def forward_features(self, x):
         # taken from https://github.com/rwightman/pytorch-image-models/blob/master/timm/models/vision_transformer.py

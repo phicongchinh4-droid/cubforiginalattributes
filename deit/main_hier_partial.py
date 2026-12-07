@@ -197,14 +197,6 @@ def get_args_parser():
 
     parser.add_argument('--sp_proportion', default=0.25, type=float)
     parser.add_argument('--fm_proportion', default=0.25, type=float)
-
-    # Attribute supervision parameters
-    parser.add_argument('--attr-path', default='', type=str,
-                        help='path to class_attribute_labels_continuous.txt')
-    parser.add_argument('--num-attributes', default=0, type=int,
-                        help='number of attributes (auto-inferred from --attr-path or --resume if 0)')
-    parser.add_argument('--attr-loss-weight', default=1.0, type=float,
-                        help='weight for attribute soft BCE loss')
     
     
     return parser
@@ -294,30 +286,6 @@ def main(args):
             prob=args.mixup_prob, switch_prob=args.mixup_switch_prob, mode=args.mixup_mode,
             label_smoothing=args.smoothing, num_classes=args.nb_classes)
 
-    class_attrs = None
-    if args.attr_path:
-        attrs_np = np.loadtxt(args.attr_path, dtype=np.float32) / 100.0
-        class_attrs = torch.from_numpy(attrs_np).clamp(0.0, 1.0)
-        if args.num_attributes == 0:
-            args.num_attributes = class_attrs.shape[1]
-        assert class_attrs.shape[0] == args.nb_classes[0], (
-            f"class_attrs rows ({class_attrs.shape[0]}) != num_classes ({args.nb_classes[0]})"
-        )
-        assert class_attrs.shape[1] == args.num_attributes, (
-            f"class_attrs cols ({class_attrs.shape[1]}) != num_attributes ({args.num_attributes})"
-        )
-        class_attrs = class_attrs.to(device)
-    elif args.num_attributes == 0 and args.resume:
-        if args.resume.startswith('https'):
-            resume_ckpt = torch.hub.load_state_dict_from_url(
-                args.resume, map_location='cpu', check_hash=True)
-        else:
-            resume_ckpt = torch.load(args.resume, map_location='cpu')
-        resume_model = resume_ckpt.get('model', {})
-        if 'attr_head.weight' in resume_model:
-            args.num_attributes = resume_model['attr_head.weight'].shape[0]
-        del resume_ckpt
-
     print(f"Creating model: {args.model}")
 
     model = create_model(
@@ -329,8 +297,7 @@ def main(args):
         drop_block_rate=None,
         img_size=args.input_size,
         nb_classes=args.nb_classes,
-        texts=args.texts,
-        num_attributes=args.num_attributes,
+        texts=args.texts
     )
     print(model)
                     
@@ -343,7 +310,7 @@ def main(args):
 
         checkpoint_model = checkpoint['model']
         state_dict = model.state_dict()
-        for k in ['head.weight', 'head.bias', 'head_dist.weight', 'head_dist.bias']:
+        for k in ['head.weight', 'head.bias', 'head_dist.weight', 'head_dist.bias', 'feats_layer.weight', 'feats_layer.bias']:
             if k in checkpoint_model and checkpoint_model[k].shape != state_dict[k].shape:
                 print(f"Removing key {k} from pretrained checkpoint")
                 del checkpoint_model[k]
@@ -489,8 +456,7 @@ def main(args):
             optimizer, device, epoch, loss_scaler,
             args.clip_grad, model_ema, mixup_fn,
             set_training_mode=args.train_mode,  # keep in eval mode for deit finetuning / train mode for training and deit III finetuning
-            args=args,
-            class_attrs=class_attrs,
+            args = args,
         )
 
         lr_scheduler.step(epoch)

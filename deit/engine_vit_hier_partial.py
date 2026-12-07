@@ -24,7 +24,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, loss_scaler, max_norm: float = 0,
                     model_ema: Optional[ModelEma] = None, mixup_fn: Optional[Mixup] = None,
-                    set_training_mode=True, args = None, class_attrs: Optional[torch.Tensor] = None):
+                    set_training_mode=True, args = None):
     model.train(set_training_mode)
     metric_logger = utils.MetricLogger(delimiter="  ")
     metric_logger.add_meter('lr', utils.SmoothedValue(window_size=1, fmt='{value:.6f}'))
@@ -69,11 +69,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
         with torch.cuda.amp.autocast():
             out = model(samples)
             sim_loss = torch.tensor(0.0)  
-            if len(out) == 5:
-                outputs, sub_out, basic_out, feats, attr_out = out
-            else:
-                outputs, sub_out, basic_out, feats = out
-                attr_out = None
+            outputs, sub_out, basic_out, feats  = out
 
             feats = feats / feats.norm(dim=-1, keepdim=True)
             caps_embed = caps_embed / caps_embed.norm(dim=-1, keepdim=True) 
@@ -89,18 +85,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
             loss_fine = 0  
             loss_sub = 0 
             loss_basic = 0
-            loss_attr = torch.tensor(0.0, device=device)
 
             if leaf_labels.shape[0] > 0:
                 # supervision for samples who have fine-grained labels. 
-                idx = leaf_labels.view(-1)
-                select_leaf_output = torch.index_select(outputs, 0, idx)
-                select_leaf_labels = torch.index_select(fine_targets, 0, idx)
+                select_leaf_output = torch.index_select(outputs, 0, leaf_labels.squeeze())
+                select_leaf_labels = torch.index_select(fine_targets, 0, leaf_labels.squeeze())
                 loss_fine += (F.cross_entropy(select_leaf_output, select_leaf_labels))
-                if attr_out is not None and class_attrs is not None and args.attr_loss_weight > 0:
-                    select_attr_out = torch.index_select(attr_out, 0, idx)
-                    target_attrs = class_attrs[select_leaf_labels]
-                    loss_attr = F.binary_cross_entropy_with_logits(select_attr_out, target_attrs)
     
             if sub_labels.shape[0] > 0:
                 # supervision for samples who have subordinate labels. 
@@ -111,7 +101,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
             loss_basic = (F.cross_entropy(basic_out, basic_targets))
 
                 
-        loss = loss_fine + loss_sub + loss_basic + sim_loss * args.sim_loss_weight + loss_attr * args.attr_loss_weight
+        loss = loss_fine + loss_sub + loss_basic + sim_loss * args.sim_loss_weight 
         loss_value = loss.item()
 
         if not math.isfinite(loss_value):
@@ -133,10 +123,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
         metric_logger.update(subord_loss=loss_sub.item())
         metric_logger.update(basic_loss=loss_basic.item())
         metric_logger.update(sim_loss=sim_loss.item())
-        metric_logger.update(attr_loss=loss_attr.item())
         metric_logger.update(lr=optimizer.param_groups[0]["lr"])
 
-        del feats, caps_embed, loss_i, loss_t, sim_loss, logits, attr_out, loss_attr
+        del feats, caps_embed, loss_i, loss_t, sim_loss, logits
         del samples, targets, outputs, loss
         torch.cuda.empty_cache()
 

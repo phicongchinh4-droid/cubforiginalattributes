@@ -57,47 +57,12 @@ class BirdRealDataset(Dataset):
 
         if is_train:
             if texts:
-                device = "cuda" if torch.cuda.is_available() else "cpu"
-                print('device', device)
-                model, _ = clip.load(clip_model, device)
-                model.eval()
-
-                #text
-                cap_dic = {}
-                f = open(texts, 'r')
-                lines = f.readlines()
-                f.close()
-                for line in lines:
-                    id = line.split('.jpg, ')[0].strip() + '.jpg'
-                    cap = line.split('.jpg, ')[1].strip()
-                    cap_dic[id] = cap
-
-                self.caps = []
-                for i in range(len(self.img_path)):
-                    id = "/".join(self.img_path[i].split('/')[-2:])
-                    self.caps.append(cap_dic[id])
-
-                self.cap_embs = []
-                num_text = len(self.caps)
-                text_bs = 256
-                with torch.no_grad():
-                    for i in range(0, num_text, text_bs):
-                        text = self.caps[i: min(num_text, i + text_bs)]
-                        captions = []
-                        for j in range(len(text)):
-                            caption_tokens = clip.tokenize(text[j])
-                            captions.append(caption_tokens)
-
-                        captions = torch.cat(captions, dim=0)
-                        text_embed = model.encode_text(captions.cuda())
-                        self.cap_embs.append(text_embed.cpu().detach().numpy())
-
-                    self.cap_embs = np.concatenate(self.cap_embs, axis=0)
-                del text_embed
-                del captions
-                del model
-                del self.caps
-                del lines
+                # Đọc ma trận 200x312 thuộc tính liên tục và chuẩn hóa về [0, 1]
+                class_attrs = np.loadtxt(texts, dtype=np.float32) / 100.0
+                self.cap_embs = np.array(
+                    [class_attrs[c] for c in self.class_label_list],
+                    dtype=np.float32
+                )
         torch.cuda.empty_cache()
 
     def __len__(self):

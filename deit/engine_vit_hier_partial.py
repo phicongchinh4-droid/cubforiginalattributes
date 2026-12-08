@@ -71,18 +71,18 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
             sim_loss = torch.tensor(0.0)  
             outputs, sub_out, basic_out, feats  = out
 
-            feats = feats / feats.norm(dim=-1, keepdim=True)
-            caps_embed = caps_embed / caps_embed.norm(dim=-1, keepdim=True)
+            feats_f = F.normalize(feats.float(), dim=-1, eps=1e-6)
+            caps_f = F.normalize(caps_embed.float(), dim=-1, eps=1e-6)
 
-            # Tìm tất cả các mẫu có cùng vector thuộc tính trong batch (cosine ~ 1.0)
             with torch.no_grad():
-                pos_mask = (torch.matmul(caps_embed, caps_embed.t()) > 0.9999).float()
-                target_i = pos_mask / pos_mask.sum(dim=-1, keepdim=True)
-                target_t = pos_mask.t() / pos_mask.t().sum(dim=-1, keepdim=True)
+                pos_mask = (torch.matmul(caps_f, caps_f.t()) > 0.999).float()
+                target_i = pos_mask / pos_mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
+                target_t = pos_mask.t() / pos_mask.t().sum(dim=-1, keepdim=True).clamp(min=1.0)
 
-            logits = torch.matmul(feats, caps_embed.t()) * 10.0
+            logits = torch.matmul(feats_f, caps_f.t()) * 10.0
             loss_i = -(target_i * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
             loss_t = -(target_t * F.log_softmax(logits.t(), dim=-1)).sum(dim=-1).mean()
+            sim_loss = (loss_i + loss_t) / 2
 
             # Multi-positive attribute contrastive loss/ Text-attr loss (CLIP Style)
             sim_loss = (loss_i + loss_t) / 2

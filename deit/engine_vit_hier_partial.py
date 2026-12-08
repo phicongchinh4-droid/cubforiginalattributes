@@ -72,13 +72,19 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
             outputs, sub_out, basic_out, feats  = out
 
             feats = feats / feats.norm(dim=-1, keepdim=True)
-            caps_embed = caps_embed / caps_embed.norm(dim=-1, keepdim=True) 
-            labels = torch.arange(len(targets)).to(device)
-            logits = torch.matmul(feats, caps_embed.t()) 
-            loss_i = F.cross_entropy(logits, labels)
-            loss_t = F.cross_entropy(logits.t(), labels)
+            caps_embed = caps_embed / caps_embed.norm(dim=-1, keepdim=True)
 
-            # Text-attr loss (CLIP style)
+            # Tìm tất cả các mẫu có cùng vector thuộc tính trong batch (cosine ~ 1.0)
+            with torch.no_grad():
+                pos_mask = (torch.matmul(caps_embed, caps_embed.t()) > 0.9999).float()
+                target_i = pos_mask / pos_mask.sum(dim=-1, keepdim=True)
+                target_t = pos_mask.t() / pos_mask.t().sum(dim=-1, keepdim=True)
+
+            logits = torch.matmul(feats, caps_embed.t()) * 10.0
+            loss_i = -(target_i * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
+            loss_t = -(target_t * F.log_softmax(logits.t(), dim=-1)).sum(dim=-1).mean()
+
+            # Multi-positive attribute contrastive loss/ Text-attr loss (CLIP Style)
             sim_loss = (loss_i + loss_t) / 2
    
             

@@ -57,12 +57,39 @@ class BirdRealDataset(Dataset):
 
         if is_train:
             if texts:
-                # Đọc ma trận 200x312 thuộc tính liên tục và chuẩn hóa về [0, 1]
+                # trees[199] = [200, 8, 23]
+                from data.birds_get_tree_target_2 import trees
+
+                # class_attrs.shape() = (200, 312)
                 class_attrs = np.loadtxt(texts, dtype=np.float32) / 100.0
-                self.cap_embs = np.array(
-                    [class_attrs[c] for c in self.class_label_list],
-                    dtype=np.float32
-                )
+
+                # Tính vector thuộc tính trung bình cho 38 Family và 13 Order
+                fam_attrs = np.zeros((38, class_attrs.shape[1]), dtype=np.float32)
+                ord_attrs = np.zeros((13, class_attrs.shape[1]), dtype=np.float32)
+                fam_cnt = np.zeros(38, dtype=np.float32)
+                ord_cnt = np.zeros(13, dtype=np.float32)
+                for row in trees:
+                    sp_i, ord_i, fam_i = row[0] - 1, row[1] - 1, row[2] - 1
+                    # Cộng các vector 312 cùng fam_i
+                    fam_attrs[fam_i] += class_attrs[sp_i]
+                    # Tổng số vector 312 cùng 1 fam_i
+                    fam_cnt[fam_i] += 1
+                    ord_attrs[ord_i] += class_attrs[sp_i]
+                    ord_cnt[ord_i] += 1
+                # Chia, tránh trường hợp chia cho 0
+                fam_attrs /= np.maximum(fam_cnt[:, None], 1.0)
+                ord_attrs /= np.maximum(ord_cnt[:, None], 1.0)
+
+                # Gán vector đúng theo cấp nhãn thực tế của ảnh (không làm lộ nhãn loài)
+                embs = []
+                for i, t in enumerate(self.labels):
+                    if t > 50:
+                        embs.append(class_attrs[self.class_label_list[i]])
+                    elif t > 12:
+                        embs.append(fam_attrs[self.subord_label_list[i]])
+                    else:
+                        embs.append(ord_attrs[self.basic_label_list[i]])
+                self.cap_embs = np.array(embs, dtype=np.float32)
         torch.cuda.empty_cache()
 
     def __len__(self):

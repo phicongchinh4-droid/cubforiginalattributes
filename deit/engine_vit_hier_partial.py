@@ -82,7 +82,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
             logits = torch.matmul(feats_f, caps_f.t()) * 10.0
             loss_i = -(target_i * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
             loss_t = -(target_t * F.log_softmax(logits.t(), dim=-1)).sum(dim=-1).mean()
-            sim_loss = (loss_i + loss_t) / 2
+            
 
             # Multi-positive attribute contrastive loss/ Text-attr loss (CLIP Style)
             sim_loss = (loss_i + loss_t) / 2

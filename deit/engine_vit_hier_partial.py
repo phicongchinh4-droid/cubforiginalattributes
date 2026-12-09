@@ -51,6 +51,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
         if 'BIRD' in args.data_set:
             leaf_labels = torch.nonzero(targets > 50, as_tuple=False)
             sub_labels = torch.nonzero(targets > 12, as_tuple=False)
+            granularity = (targets > 12).long() + (targets > 50).long()
 
         elif 'IMNET-F' in args.data_set:
             leaf_labels = torch.nonzero(targets > 146, as_tuple=False)
@@ -79,9 +80,15 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
                 target_i = pos_mask / pos_mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
                 target_t = pos_mask.t() / pos_mask.t().sum(dim=-1, keepdim=True).clamp(min=1.0)
 
+                weight_map = torch.tensor([0.1, 0.5, 1.0], device=device)  # [Basic, Subord, Species]
+                level_weights = weight_map[granularity]
+
             logits = torch.matmul(feats_f, caps_f.t()) * 10.0
-            loss_i = -(target_i * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
-            loss_t = -(target_t * F.log_softmax(logits.t(), dim=-1)).sum(dim=-1).mean()
+            loss_i_per_sample = -(target_i * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
+            loss_t_per_sample = -(target_t * F.log_softmax(logits.t(), dim=-1)).sum(dim=-1).mean()
+
+            loss_i = (loss_i_per_sample * level_weights).mean()
+            loss_t = (loss_t_per_sample * level_weights).mean()
             
 
             # Multi-positive attribute contrastive loss/ Text-attr loss (CLIP Style)

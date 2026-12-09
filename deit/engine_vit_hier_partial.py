@@ -80,7 +80,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: DistillationLoss,
                 target_i = pos_mask / pos_mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
                 target_t = pos_mask.t() / pos_mask.t().sum(dim=-1, keepdim=True).clamp(min=1.0)
 
-                weight_map = torch.tensor([0.1, 0.5, 1.0], device=device)  # [Basic, Subord, Species]
+                weight_map = torch.tensor([0, 0, 1.0], device=device)  # [Basic, Subord, Species]
                 level_weights = weight_map[granularity]
 
             logits = torch.matmul(feats_f, caps_f.t()) * 10.0
